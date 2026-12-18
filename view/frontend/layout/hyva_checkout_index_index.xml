@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<!--
+/**
+ * Copyright © - LiquidLab Agency - All rights reserved.
+ * See LICENSE.txt for license details.
+ */
+-->
+<page xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:noNamespaceSchemaLocation="urn:magento:framework:View/Layout/etc/page_configuration.xsd">
+    <body>
+        <!--
+            The pickup point picker (component/pudo-point.phtml) is a Magewire component that usually first
+            appears in a Magewire update, and scripts in Magewire updates never run under the checkout CSP.
+            Its Alpine component is therefore registered here, once, with the checkout page.
+        -->
+        <referenceContainer name="hyva.checkout.api-v1.shipping-methods">
+            <block name="liquidlab.hyvacargus.pudo-point.js"
+                   template="Liquidlab_HyvaCargus::component/js/pudo-point.phtml"
+                   ifconfig="carriers/cargus_shipandgo/active"/>
+        </referenceContainer>
+    </body>
+</page>

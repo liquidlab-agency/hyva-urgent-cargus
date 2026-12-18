@@ -35,5 +35,6 @@ After purchase, the chosen pickup point is shown on the order (and in the accoun
 ## Behaviour & requirements
 
 - **Validation** — a pickup point must be selected before a Cargus Ship & Go order can be placed.
+- **Strict Content Security Policy** — works on checkouts that enforce a strict CSP, with both Alpine builds; the map library and its styles load from the base module's own static files, so no third-party script host needs to be allowed.
 - **No configuration of its own** — it detects Cargus Ship & Go methods (`cargus_shipandgo*`) and reuses the base module's settings and pickup-point data.
 - **Requires:** the base **Urgent CargusShipGo** module (configured with your Cargus API credentials), **Hyvä Checkout**, and **Magewire**. PHP 8.1+.

@@ -8,21 +8,16 @@ declare(strict_types=1);
 
 use Magento\Framework\Escaper;
 use Urgent\CargusShipGo\Block\Order\Info;
-use Hyva\Theme\Model\ViewModelRegistry;
-use Hyva\Theme\ViewModel\HyvaCsp;
 
 /** @var Info $block */
 /** @var Escaper $escaper */
-/** @var ViewModelRegistry $viewModels */
 
-$hyvaCsp = $viewModels->require(HyvaCsp::class);
 $googleUrl = 'https://www.google.com/maps/dir/?api=1&travelmode=driving&layer=traffic&destination=';
 $wazeUrl = 'https://waze.com/ul?ll=';
 ?>
 
 <?php if ($block->hasPudo() && $pudo = $block->getPudo()): ?>
-<div class="block block-order-details-view bg-white rounded-lg shadow-sm border border-gray-200 mb-6"
-     x-data="pudoInfoComponent()">
+<div class="block block-order-details-view bg-white rounded-lg shadow-sm border border-gray-200 mb-6">
      
     <div class="block-content p-6">
         <div class="box box-order-shipping-method">
@@ -120,21 +115,4 @@ $wazeUrl = 'https://waze.com/ul?ll=';
         </div>
     </div>
 </div>
-
-<script>
-function pudoInfoComponent() {
-    return {
-        // Component initialization
-        init() {
-            console.log('PUDO info component initialized');
-        }
-    };
-}
-
-// Register with Alpine.js
-document.addEventListener('alpine:init', () => {
-    Alpine.data('pudoInfoComponent', pudoInfoComponent);
-});
-</script>
-<?php $hyvaCsp->registerInlineScript() ?>
 <?php endif; ?>

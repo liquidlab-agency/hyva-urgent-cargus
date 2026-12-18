@@ -1,0 +1,432 @@
+<?php
+/**
+ * Copyright © - LiquidLab Agency - All rights reserved.
+ * See LICENSE.txt for license details.
+ */
+
+declare(strict_types=1);
+
+use Hyva\Theme\Model\ViewModelRegistry;
+use Hyva\Theme\ViewModel\HyvaCsp;
+use Magento\Framework\Escaper;
+
+/** @var Escaper $escaper */
+/** @var ViewModelRegistry $viewModels */
+
+$hyvaCsp = $viewModels->require(HyvaCsp::class);
+
+// Alpine component for Liquidlab_HyvaCargus::component/pudo-point.phtml (a Magewire component).
+// Rendered once with the checkout page, outside every Magewire component, so the registration is in the
+// initial HTML even when the pickup point picker first appears in a Magewire update.
+// Per-instance values come from data-* attributes on the component root (R5).
+?>
+<script>
+    function hyvaCargusLoadAsset(type, url) {
+        const cache = hyvaCargusLoadAsset.cache || (hyvaCargusLoadAsset.cache = {});
+        if (!url) {
+            return Promise.reject(new Error('Missing map asset URL'));
+        }
+        if (!cache[url]) {
+            cache[url] = new Promise((resolve, reject) => {
+                const element = document.createElement(type);
+                if (type === 'link') {
+                    element.rel = 'stylesheet';
+                    element.href = url;
+                } else {
+                    element.src = url;
+                    element.async = true;
+                }
+                element.addEventListener('load', () => resolve(), {once: true});
+                element.addEventListener('error', () => {
+                    delete cache[url];
+                    element.remove();
+                    reject(new Error('Failed to load: ' + url));
+                }, {once: true});
+                document.head.appendChild(element);
+            });
+        }
+        return cache[url];
+    }
+
+    function hyvaCargusPudoPicker() {
+        const labels = {
+            loading: '<?= $escaper->escapeJs(__('Loading...')) ?>',
+            chooseOnMap: '<?= $escaper->escapeJs(__('Choose Pickup Point on Map')) ?>',
+            failedToLoadMap: '<?= $escaper->escapeJs(__('Failed to load map')) ?>',
+            noPickupPoints: '<?= $escaper->escapeJs(__('No pickup points available')) ?>',
+            selectThisPoint: '<?= $escaper->escapeJs(__('Select This Point')) ?>',
+            cash: '<?= $escaper->escapeJs(__('Cash')) ?>',
+            card: '<?= $escaper->escapeJs(__('Card')) ?>',
+            online: '<?= $escaper->escapeJs(__('Online')) ?>',
+            paymentMethods: '<?= $escaper->escapeJs(__('Payment methods')) ?>'
+        };
+
+        // Leaflet objects and pin data stay in this closure, outside Alpine reactive data.
+        let root = null;
+        let component = null;
+        let map = null;
+        let mapContainer = null;
+        let pins = [];
+        let icons = {};
+        let customerLocation = null;
+
+        const emptyPudo = () => ({
+            id: '', name: '', address: '', latitude: '', longitude: '', type: '', paymentInfo: ''
+        });
+
+        const readJson = (value, fallback) => {
+            if (!value) {
+                return fallback;
+            }
+            try {
+                const parsed = JSON.parse(value);
+                return parsed && typeof parsed === 'object' ? parsed : fallback;
+            } catch (error) {
+                return fallback;
+            }
+        };
+
+        // Escapes text for HTML text and attribute values (quotes included).
+        const escapeHtml = (value) => (value === null || value === undefined ? '' : String(value))
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+
+        const getPaymentInfo = (paymentType) => {
+            let payments = null;
+            try {
+                payments = typeof paymentType === 'string' ? JSON.parse(paymentType || '{}') : paymentType;
+            } catch (error) {
+                return '';
+            }
+            if (!payments || typeof payments !== 'object') {
+                return '';
+            }
+            const info = [];
+            if (payments.Cash) {
+                info.push(labels.cash);
+            }
+            if (payments.Card) {
+                info.push(labels.card);
+            }
+            if (payments.Online) {
+                info.push(labels.online);
+            }
+            return info.length > 0 ? labels.paymentMethods + ': ' + info.join(', ') : '';
+        };
+
+        const formatOpenHours = (pin) => {
+            const days = [
+                {label: 'Mon', start: pin.open_hours_mo_start, end: pin.open_hours_mo_end},
+                {label: 'Tue', start: pin.open_hours_tu_start, end: pin.open_hours_tu_end},
+                {label: 'Wed', start: pin.open_hours_we_start, end: pin.open_hours_we_end},
+                {label: 'Thu', start: pin.open_hours_th_start, end: pin.open_hours_th_end},
+                {label: 'Fri', start: pin.open_hours_fr_start, end: pin.open_hours_fr_end},
+                {label: 'Sat', start: pin.open_hours_sa_start, end: pin.open_hours_sa_end},
+                {label: 'Sun', start: pin.open_hours_su_start, end: pin.open_hours_su_end}
+            ];
+            const groups = [];
+            let current = null;
+            days.forEach((day) => {
+                if (!day.start || !day.end) {
+                    return;
+                }
+                const hours = escapeHtml(day.start) + '-' + escapeHtml(day.end);
+                if (current && current.hours === hours) {
+                    current.endDay = day.label;
+                    return;
+                }
+                if (current) {
+                    groups.push(current);
+                }
+                current = {startDay: day.label, endDay: day.label, hours: hours};
+            });
+            if (current) {
+                groups.push(current);
+            }
+            if (groups.length === 0) {
+                return '';
+            }
+            const formatted = groups.map((group) => {
+                const range = group.startDay === group.endDay ? group.startDay : group.startDay + '-' + group.endDay;
+                return range + ': ' + group.hours;
+            }).join('<br>');
+            return `
+                <div class="text-xs text-gray-600 mb-2">
+                    <strong>🕒 Hours:</strong><br>
+                    <span class="font-mono">${formatted}</span>
+                </div>
+            `;
+        };
+
+        // Popup markup: no inline event handlers and no style attributes (checkout CSP). The select button
+        // carries data-pudo-select and is handled by onMapClick; a broken picture is hidden by onPictureError.
+        const createPopupContent = (pin) => {
+            const paymentInfo = getPaymentInfo(pin.accepted_payment_type);
+            const picture = pin.main_picture ? `
+                <div class="mb-2">
+                    <img src="${escapeHtml(pin.main_picture)}"
+                         alt="${escapeHtml(pin.name)}"
+                         class="w-full object-cover rounded border"
+                         data-pudo-picture>
+                </div>
+            ` : '';
+            const phone = pin.phone_number ? `
+                <p class="text-xs text-gray-600 mb-1">
+                    <strong>📞 Phone:</strong>
+                    <a href="tel:${escapeHtml(pin.phone_number)}" class="text-blue-600 hover:text-blue-800">
+                        ${escapeHtml(pin.phone_number)}
+                    </a>
+                </p>
+            ` : '';
+            const description = pin.address_description ? `
+                <div class="text-xs text-gray-600 mb-2 p-2 bg-gray-50 rounded border-l-2 border-blue-200">
+                    <strong>ℹ️ Info:</strong><br>
+                    <span class="whitespace-pre-line">${escapeHtml(pin.address_description).replace(/\n/g, '<br>')}</span>
+                </div>
+            ` : '';
+            return `
+                <div class="max-w-sm flex flex-col">
+                    <div class="flex-shrink-0 p-3 border-b border-gray-200">
+                        ${picture}
+                        <h4 class="font-medium text-gray-900 mb-1">${escapeHtml(pin.name)}</h4>
+                        <p class="text-sm text-gray-600 mb-1">${escapeHtml(pin.address)}</p>
+                    </div>
+                    <div class="flex-1 overflow-y-auto p-3 space-y-2 max-h-[200px]">
+                        ${phone}
+                        ${formatOpenHours(pin)}
+                        ${paymentInfo ? `<p class="text-xs text-gray-500">${escapeHtml(paymentInfo)}</p>` : ''}
+                        ${description}
+                    </div>
+                    <div class="flex-shrink-0 p-3 border-t border-gray-200 bg-white">
+                        <button type="button"
+                                data-pudo-select="${escapeHtml(pin.pudo_id)}"
+                                class="w-full px-3 py-2 bg-blue-600 text-white text-sm font-medium rounded hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition-colors">
+                            ${escapeHtml(labels.selectThisPoint)}
+                        </button>
+                    </div>
+                </div>
+            `;
+        };
+
+        const findMagewireComponent = () => {
+            const id = root ? root.dataset.magewireId : '';
+            return id && window.Magewire ? window.Magewire.find(id) : null;
+        };
+
+        // One delegated listener on the map container replaces the inline onclick of the popup button.
+        // It sits below the modal content element, whose @click.stop would stop a listener on the root.
+        const onMapClick = (event) => {
+            const target = event.target;
+            const button = target && typeof target.closest === 'function'
+                ? target.closest('[data-pudo-select]')
+                : null;
+            if (!button || !component) {
+                return;
+            }
+            event.preventDefault();
+            const pudoId = button.getAttribute('data-pudo-select');
+            const pin = pins.find((item) => String(item.pudo_id) === pudoId);
+            if (pin) {
+                component.selectPudo(pin);
+            }
+        };
+
+        // Image error events do not bubble, so this listener is registered in the capture phase.
+        const onPictureError = (event) => {
+            const target = event.target;
+            if (target && target.tagName === 'IMG' && target.hasAttribute('data-pudo-picture')) {
+                target.classList.add('hidden');
+            }
+        };
+
+        const destroyMap = () => {
+            if (mapContainer) {
+                mapContainer.removeEventListener('click', onMapClick);
+                mapContainer.removeEventListener('error', onPictureError, true);
+                mapContainer = null;
+            }
+            if (map) {
+                // Finish a running zoom animation first: its 250 ms timer would otherwise run on a removed map.
+                if (map._animatingZoom && typeof map._onZoomTransitionEnd === 'function') {
+                    map._onZoomTransitionEnd();
+                }
+                map.remove();
+                map = null;
+            }
+        };
+
+        const readMapData = () => {
+            const data = readJson(root.dataset.cargus, {});
+            pins = Array.isArray(data.pins) ? data.pins : [];
+            icons = data.icons && typeof data.icons === 'object' ? data.icons : {};
+            customerLocation = data.customerLocation || null;
+            if (pins.length === 0) {
+                throw new Error(labels.noPickupPoints);
+            }
+        };
+
+        const loadLeaflet = () => {
+            const css = hyvaCargusLoadAsset('link', root.dataset.leafletCss);
+            const js = window.L && typeof window.L.map === 'function'
+                ? Promise.resolve()
+                : hyvaCargusLoadAsset('script', root.dataset.leafletJs);
+            return Promise.all([css, js]).then(() => {
+                if (!window.L || typeof window.L.map !== 'function') {
+                    throw new Error('Leaflet library not loaded');
+                }
+            });
+        };
+
+        const createIcon = (url) => url ? window.L.icon({
+            iconUrl: url,
+            iconSize: [50, 56],
+            iconAnchor: [15, 36],
+            popupAnchor: [10, 12]
+        }) : null;
+
+        const createMap = () => {
+            const L = window.L;
+            const container = root.querySelector('[data-cargus-map]');
+            if (!container) {
+                throw new Error('Map container not found');
+            }
+            destroyMap();
+
+            let center = [44.4268, 26.1025];
+            let zoom = 8;
+            if (customerLocation && customerLocation.lat && customerLocation.lng) {
+                center = [Number(customerLocation.lat), Number(customerLocation.lng)];
+                zoom = 15;
+            }
+
+            map = L.map(container, {tap: false}).setView(center, zoom);
+            mapContainer = container;
+            container.addEventListener('click', onMapClick);
+            container.addEventListener('error', onPictureError, true);
+
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                minZoom: 5,
+                maxZoom: 18,
+                attribution: '&copy; <a href="https://openstreetmap.org/copyright">OpenStreetMap</a>'
+            }).addTo(map);
+
+            const pudoIcon = createIcon(icons.pin);
+            const lockerIcon = createIcon(icons.locker) || pudoIcon;
+            const markers = [];
+            pins.forEach((pin) => {
+                const latitude = Number(pin.latitude);
+                const longitude = Number(pin.longitude);
+                if (!latitude || !longitude) {
+                    return;
+                }
+                const icon = Number(pin.point_type) < 50 ? pudoIcon : lockerIcon;
+                const marker = L.marker([latitude, longitude], icon ? {icon: icon} : {}).addTo(map);
+                marker.bindPopup(createPopupContent(pin));
+                markers.push(marker);
+            });
+
+            if (markers.length > 0 && customerLocation && pins.length < 100) {
+                map.fitBounds(L.featureGroup(markers).getBounds().pad(0.2), {maxZoom: 16, padding: [20, 20]});
+            }
+        };
+
+        return {
+            isLoading: false,
+            showModal: false,
+            mapError: '',
+            hasSelectedPudo: false,
+            selectedPudo: emptyPudo(),
+
+            init() {
+                root = this.$root;
+                component = this;
+                this.hasSelectedPudo = root.dataset.hasSelectedPudo === 'true';
+                this.selectedPudo = Object.assign(emptyPudo(), readJson(root.dataset.selectedPudo, {}));
+            },
+
+            // Magewire removes the component when the shipping method changes: release the map with it.
+            destroy() {
+                destroyMap();
+            },
+
+            get isNotLoading() {
+                return !this.isLoading;
+            },
+
+            get mapButtonLabel() {
+                return this.isLoading ? labels.loading : labels.chooseOnMap;
+            },
+
+            async openMapModal() {
+                if (this.isLoading) {
+                    return;
+                }
+                this.showModal = true;
+                this.isLoading = true;
+                this.mapError = '';
+                try {
+                    readMapData();
+                    await loadLeaflet();
+                    // Let Alpine show the modal before Leaflet measures the container. A timer, unlike
+                    // $nextTick, does not wait for the x-transition animation frames.
+                    await new Promise((resolve) => setTimeout(resolve, 0));
+                    // The shopper may have closed the modal while the map assets were loading.
+                    if (!this.showModal) {
+                        return;
+                    }
+                    createMap();
+                } catch (error) {
+                    destroyMap();
+                    this.mapError = error && error.message ? error.message : labels.failedToLoadMap;
+                    console.error('Pickup point map error:', error);
+                } finally {
+                    this.isLoading = false;
+                }
+            },
+
+            closeModal() {
+                this.showModal = false;
+                destroyMap();
+            },
+
+            retryMapLoad() {
+                this.mapError = '';
+                return this.openMapModal();
+            },
+
+            selectPudo(pin) {
+                const pudoId = String(pin.pudo_id);
+                this.selectedPudo = {
+                    id: pudoId,
+                    name: pin.name ? String(pin.name) : '',
+                    address: pin.address ? String(pin.address) : '',
+                    latitude: pin.latitude ? String(pin.latitude) : '',
+                    longitude: pin.longitude ? String(pin.longitude) : '',
+                    type: String(pin.point_type || pin.type || ''),
+                    paymentInfo: getPaymentInfo(pin.accepted_payment_type)
+                };
+                this.hasSelectedPudo = true;
+                const wire = findMagewireComponent();
+                if (wire) {
+                    wire.selectPudoPoint(pudoId);
+                }
+                this.closeModal();
+            },
+
+            clearSelection() {
+                this.selectedPudo = emptyPudo();
+                this.hasSelectedPudo = false;
+                const wire = findMagewireComponent();
+                if (wire) {
+                    wire.clearPudoPoint();
+                }
+            }
+        };
+    }
+
+    window.addEventListener('alpine:init', () => Alpine.data('hyvaCargusPudoPicker', hyvaCargusPudoPicker), {once: true});
+</script>
+<?php $hyvaCsp->registerInlineScript() ?>

@@ -2,7 +2,7 @@
     "name": "liquidlab-agency/hyva-urgent-cargus",
     "description": "Hyva Checkout compatibility module for Urgent Cargus",
     "type": "magento2-module",
-    "version": "1.0.0",
+    "version": "1.0.2",
     "license": "proprietary",
     "authors": [
         {

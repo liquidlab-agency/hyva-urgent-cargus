@@ -22,8 +22,7 @@ $uniqueId = md5($block->getNameInLayout());
 
 <?php if ($returnCode): ?>
     <div class="block block-order-details-view mb-6" 
-         x-data="returnCodeComponent_<?= $uniqueId ?>()" 
-         x-init="init()">
+         x-data="returnCodeComponent_<?= /* @noEscape */ $uniqueId ?>">
          
         <div class="block-content">
             <div class="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
@@ -50,13 +49,13 @@ $uniqueId = md5($block->getNameInLayout());
                         </div>
                         
                         <div class="relative inline-block">
-                            <button @click="copyReturnCode()" 
+                            <button @click="copyReturnCode" 
                                     :disabled="copying"
                                     class="group relative inline-flex items-center px-6 py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white font-medium rounded-lg transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
                                     type="button">
                                 
                                 <!-- Copy Icon -->
-                                <svg x-show="!copying && !copied" 
+                                <svg x-show="showCopyIcon" 
                                      class="w-5 h-5 mr-2" 
                                      fill="none" 
                                      stroke="currentColor" 
@@ -126,7 +125,7 @@ $uniqueId = md5($block->getNameInLayout());
     </div>
 
     <script>
-        function returnCodeComponent_<?= $uniqueId ?>() {
+        function returnCodeComponent_<?= /* @noEscape */ $uniqueId ?>() {
             return {
                 // Component State
                 copying: false,
@@ -147,10 +146,10 @@ $uniqueId = md5($block->getNameInLayout());
                     }
                     return this.returnCode;
                 },
-                
-                // Component Lifecycle
-                init() {
-                    console.log('Return Code component initialized');
+
+                // Copy icon: shown while neither copying nor copied
+                get showCopyIcon() {
+                    return !this.copying && !this.copied;
                 },
                 
                 // Copy Functionality
@@ -231,9 +230,10 @@ $uniqueId = md5($block->getNameInLayout());
         }
         
         // Register with Alpine.js
-        document.addEventListener('alpine:init', () => {
-            Alpine.data('returnCodeComponent_<?= $uniqueId ?>', returnCodeComponent_<?= $uniqueId ?>);
-        });
+        window.addEventListener('alpine:init', () => Alpine.data(
+            'returnCodeComponent_<?= /* @noEscape */ $uniqueId ?>',
+            returnCodeComponent_<?= /* @noEscape */ $uniqueId ?>
+        ), {once: true});
     </script>
     <?php $hyvaCsp->registerInlineScript() ?>
 <?php endif; ?>

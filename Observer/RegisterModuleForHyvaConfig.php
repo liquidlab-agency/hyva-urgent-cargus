@@ -1,7 +1,7 @@
 <?php
 
 /**
- * Copyright © - Liquidlab - All rights reserved.
+ * Copyright © - Liquidlab
  * See LICENSE.txt for license details.
  */
 

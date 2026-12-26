@@ -1,6 +1,6 @@
 <?php
 /**
- * Copyright © - LiquidLab Agency - All rights reserved.
+ * Copyright © - LiquidLab Agency
  * See LICENSE.txt for license details.
  */
 

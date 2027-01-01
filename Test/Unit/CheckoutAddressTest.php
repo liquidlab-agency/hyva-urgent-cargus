@@ -23,6 +23,8 @@ use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use ReflectionClass;
+use Urgent\Base\Api\CountyRepositoryInterface;
+use Urgent\Base\Api\Data\CountyInterface;
 use Urgent\CargusShipGo\Api\Data\PudoInterface;
 use Urgent\CargusShipGo\Api\PudoRepositoryInterface;
 use Urgent\CargusShipGo\Model\PudoRepository;
@@ -49,13 +51,16 @@ class CheckoutAddressTest extends TestCase
         'postcode' => '123456',
     ];
     private const EMPTY = ['company' => '', 'street' => '', 'city' => '', 'postcode' => ''];
+    private const LOCKER_REGION_ID = 20;
 
     private SessionCheckout $session;
     private QuoteAddress $address;
     private Quote $quote;
     private CartRepositoryInterface $quoteRepository;
     private PudoRepositoryInterface $pudoRepository;
+    private CountyRepositoryInterface $countyRepository;
     private ?PudoPoint $component = null;
+    private ?string $pointAddress = 'Lockertown, Parcel Street, Nr. 5, 123456';
 
     protected function setUp(): void
     {
@@ -92,7 +97,6 @@ class CheckoutAddressTest extends TestCase
             }
         };
         $this->quote->address = $this->address;
-
         $this->session = new class extends SessionCheckout {
             public Quote $quote;
             private array $values = [];
@@ -122,7 +126,6 @@ class CheckoutAddressTest extends TestCase
             }
         };
         $this->session->quote = $this->quote;
-
         $this->quoteRepository = $this->createStub(CartRepositoryInterface::class);
         // Magento saves a changed address with the cart, even when the cart's own columns are unchanged.
         $this->quoteRepository->method('save')->willReturnCallback(function (): void {
@@ -135,13 +138,26 @@ class CheckoutAddressTest extends TestCase
             if ($id !== self::POINT_ID) {
                 throw new NoSuchEntityException(__('Unknown point'));
             }
-            $point = $this->createStub(PudoInterface::class);
-            $point->method('getPudoId')->willReturn(self::POINT_ID);
-            $point->method('getName')->willReturn(self::POINT['company']);
-            $point->method('getAddress')->willReturn('Lockertown, Parcel Street, Nr. 5, 123456');
-            $point->method('getCounty')->willReturn('Locker County');
-
+            $point = $this->createConfiguredStub(PudoInterface::class, [
+                'getPudoId' => self::POINT_ID,
+                'getName' => self::POINT['company'],
+                'getAddress' => $this->pointAddress,
+                'getCounty' => 'Locker County',
+                'getCity' => self::POINT['city'],
+                'getStreetName' => 'Parcel Street',
+                'getStreetNo' => 'Nr. 5',
+                'getPostalCode' => self::POINT['postcode'],
+            ]);
             return $point;
+        });
+
+        $this->countyRepository = $this->createStub(CountyRepositoryInterface::class);
+        $this->countyRepository->method('getByName')->willReturnCallback(function (string $name): CountyInterface {
+            if ($name !== 'Locker County') {
+                throw new NoSuchEntityException(__('Unknown county'));
+            }
+            $county = ['getName' => $name, 'getRegionId' => self::LOCKER_REGION_ID];
+            return $this->createConfiguredStub(CountyInterface::class, $county);
         });
     }
 
@@ -179,6 +195,9 @@ class CheckoutAddressTest extends TestCase
 
         $this->assertSame(self::POINT, $this->addressFields($order));
         $this->assertSame(self::POINT_ID, (int) $order->getData('pudo_id'));
+        $this->assertSame(self::LOCKER_REGION_ID, $order->getData('region_id'));
+        $this->assertSame('Locker County', $order->getData('region'));
+        $this->assertSame(10, $this->address->getData('region_id'));
     }
 
     public function testSelectionSurvivesSwitchingBackAndForth(): void
@@ -248,6 +267,8 @@ class CheckoutAddressTest extends TestCase
         $this->chooseMethod(self::COURIER);
 
         $this->assertSame(self::EMPTY, $this->addressFields($this->address));
+        // The base module falls back to the customer's name on the AWB only when the company is null.
+        $this->assertNull($this->address->getCompany());
         $this->assertSame('County', $this->address->getRegion());
         $this->assertNull($this->address->getPudoId());
     }
@@ -269,6 +290,41 @@ class CheckoutAddressTest extends TestCase
 
         $this->assertSame(self::OWN, $this->addressFields($order));
         $this->assertSame(9, (int) $order->getData('pudo_id'));
+    }
+
+    public function testPointAddressWithoutAPostcodeTakesThePointsPostcode(): void
+    {
+        $this->pointAddress = 'Lockertown, Parcel Street, Nr. 5';
+        $this->pickPoint();
+
+        $this->assertSame(self::POINT, $this->addressFields($this->placeOrder()));
+    }
+
+    public function testPointWithoutAFullAddressUsesItsStreetAndCity(): void
+    {
+        $this->pointAddress = null;
+        $this->pickPoint();
+        $order = $this->placeOrder();
+
+        $this->assertSame(
+            array_replace(self::POINT, ['street' => 'Parcel Street Nr. 5']),
+            $this->addressFields($order)
+        );
+    }
+
+    public function testCustomerWithALostSessionIsAskedToPickThePointAgain(): void
+    {
+        $this->pickPoint();
+        $this->session->unsetData(PudoPoint::CARGUS_PUDO_SESSION_KEY);
+        $this->component = null;
+
+        $results = $this->createMock(EvaluationResultFactory::class);
+        $results->expects($this->once())->method('createErrorMessageEvent');
+        $results->expects($this->never())->method('createSuccess');
+        $this->component()->evaluateCompletion($results);
+
+        $this->assertSame(self::POINT_ID, (int) $this->address->getPudoId());
+        $this->assertSame(self::POINT_ID, (int) $this->placeOrder()->getData('pudo_id'));
     }
 
     private function pickPoint(): void
@@ -315,7 +371,11 @@ class CheckoutAddressTest extends TestCase
             {
             }
         };
-        $orderAddress->addData($this->addressFields($this->address));
+        $orderAddress->addData($this->addressFields($this->address) + [
+            'country_id' => $this->address->getData('country_id'),
+            'region_id' => $this->address->getData('region_id'),
+            'region' => $this->address->getData('region'),
+        ]);
         if ($this->address->getShippingMethod() === self::PICKUP) {
             $orderAddress->setData('pudo_id', $this->address->getPudoId());
         }
@@ -371,6 +431,7 @@ class CheckoutAddressTest extends TestCase
             SessionCheckout::class => $this->session,
             CartRepositoryInterface::class => $this->quoteRepository,
             PudoRepositoryInterface::class => $this->pudoRepository,
+            CountyRepositoryInterface::class => $this->countyRepository,
             LoggerInterface::class => new NullLogger(),
         ];
 

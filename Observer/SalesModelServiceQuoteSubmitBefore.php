@@ -12,16 +12,20 @@ use Liquidlab\HyvaCargus\Model\PickupAddress;
 use Magento\Checkout\Model\Session as SessionCheckout;
 use Magento\Framework\Event\Observer;
 use Magento\Framework\Event\ObserverInterface;
+use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Quote\Model\Quote;
 use Magento\Sales\Model\Order;
 use Psr\Log\LoggerInterface;
+use Urgent\Base\Api\CountyRepositoryInterface;
+use Urgent\CargusShipGo\Api\Data\PudoInterface;
 
 class SalesModelServiceQuoteSubmitBefore implements ObserverInterface
 {
     public function __construct(
         private readonly SessionCheckout $sessionCheckout,
         private readonly LoggerInterface $logger,
-        private readonly PickupAddress $pickupAddress
+        private readonly PickupAddress $pickupAddress,
+        private readonly CountyRepositoryInterface $countyRepository
     ) {
     }
 
@@ -81,6 +85,8 @@ class SalesModelServiceQuoteSubmitBefore implements ObserverInterface
     {
         // Parse PUDO address if it's a full address string
         $addressParts = $this->parsePudoAddress($pudoData['address'] ?? '');
+        // Fills in what the address string lacks, so no part of the customer's own address stays on the order.
+        $point = $this->pickupAddress->getPoint((int)$pudoData['pudo_id']);
 
         // Update shipping address with PUDO details
         $shippingAddress->setCompany($pudoData['name'] ?? 'PUDO Point');
@@ -90,21 +96,50 @@ class SalesModelServiceQuoteSubmitBefore implements ObserverInterface
             $shippingAddress->setStreet([$addressParts['street']]);
         } elseif (!empty($pudoData['address'])) {
             $shippingAddress->setStreet([$pudoData['address']]);
+        } elseif ($point) {
+            $shippingAddress->setStreet([trim($point->getStreetName() . ' ' . $point->getStreetNo())]);
         }
 
         // Set city
         if (!empty($addressParts['city'])) {
             $shippingAddress->setCity($addressParts['city']);
-        } elseif (!empty($pudoData['city'])) {
-            $shippingAddress->setCity($pudoData['city']);
+        } elseif ($point) {
+            $shippingAddress->setCity($point->getCity());
         }
 
-        // Set postal code
-        if (!empty($addressParts['postal_code'])) {
-            $shippingAddress->setPostcode($addressParts['postal_code']);
+        $shippingAddress->setPostcode($addressParts['postal_code'] ?: (string)$point?->getPostalCode());
+
+        if ($point) {
+            $this->setPointCounty($shippingAddress, $point);
         }
 
         $shippingAddress->setPudoId((int)$pudoData['pudo_id']);
+    }
+
+    /**
+     * The base module books the AWB to the order address's county, so it has to be the point's.
+     *
+     * @param \Magento\Sales\Api\Data\OrderAddressInterface $shippingAddress
+     * @param PudoInterface $point
+     * @return void
+     */
+    private function setPointCounty($shippingAddress, PudoInterface $point): void
+    {
+        if ($shippingAddress->getCountryId() !== 'RO') {
+            return;
+        }
+
+        try {
+            $county = $this->countyRepository->getByName($point->getCounty());
+        } catch (NoSuchEntityException $e) {
+            return;
+        }
+
+        // A county with no Magento region is left alone: the base module cannot make an AWB without a region id.
+        if ($county->getRegionId()) {
+            $shippingAddress->setRegionId($county->getRegionId());
+            $shippingAddress->setRegion($county->getName());
+        }
     }
 
     /**

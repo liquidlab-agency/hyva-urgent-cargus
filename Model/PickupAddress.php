@@ -12,6 +12,7 @@ namespace Liquidlab\HyvaCargus\Model;
 use Magento\Checkout\Model\Session as SessionCheckout;
 use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Quote\Model\Quote\Address;
+use Urgent\CargusShipGo\Api\Data\PudoInterface;
 use Urgent\CargusShipGo\Api\PudoRepositoryInterface;
 
 /**
@@ -45,11 +46,21 @@ class PickupAddress
         }
 
         $original = (array)$this->sessionCheckout->getData(self::ORIGINAL_SESSION_KEY);
-        $address->setCompany($original['company'] ?? '');
+        // Null, not an empty string: the base module then puts the customer's name on the AWB.
+        $address->setCompany($original['company'] ?? null);
         $address->setStreet($original['street'] ?? []);
         $address->setCity($original['city'] ?? '');
         $address->setPostcode($original['postcode'] ?? '');
         $this->sessionCheckout->unsetData(self::ORIGINAL_SESSION_KEY);
+    }
+
+    public function getPoint(int $pudoId): ?PudoInterface
+    {
+        try {
+            return $this->pudoRepository->getByPudoId($pudoId);
+        } catch (NoSuchEntityException $e) {
+            return null;
+        }
     }
 
     /**
@@ -70,10 +81,6 @@ class PickupAddress
             return (string)($selection['name'] ?? '');
         }
 
-        try {
-            return $this->pudoRepository->getByPudoId($pudoId)->getName();
-        } catch (NoSuchEntityException $e) {
-            return '';
-        }
+        return (string)$this->getPoint($pudoId)?->getName();
     }
 }

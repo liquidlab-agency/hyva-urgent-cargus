@@ -8,24 +8,30 @@ declare(strict_types=1);
 
 namespace Liquidlab\HyvaCargus\Observer;
 
+use Liquidlab\HyvaCargus\Model\PickupAddress;
 use Magento\Checkout\Model\Session as SessionCheckout;
 use Magento\Framework\Event\Observer;
 use Magento\Framework\Event\ObserverInterface;
+use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Quote\Model\Quote;
 use Magento\Sales\Model\Order;
 use Psr\Log\LoggerInterface;
+use Urgent\Base\Api\CountyRepositoryInterface;
+use Urgent\CargusShipGo\Api\Data\PudoInterface;
 
 class SalesModelServiceQuoteSubmitBefore implements ObserverInterface
 {
     public function __construct(
         private readonly SessionCheckout $sessionCheckout,
-        private readonly LoggerInterface $logger
+        private readonly LoggerInterface $logger,
+        private readonly PickupAddress $pickupAddress,
+        private readonly CountyRepositoryInterface $countyRepository
     ) {
     }
 
     /**
-     * Ensure PUDO address is properly set in quote before order conversion
-     * This replaces the JavaScript functionality from the original Cargus module
+     * Put the chosen pickup point on the order's shipping address. The cart address is not changed,
+     * so it still holds the customer's own address if the order is not paid and the cart comes back.
      * 
      * @param Observer $observer
      * @return void
@@ -42,25 +48,24 @@ class SalesModelServiceQuoteSubmitBefore implements ObserverInterface
                 return;
             }
 
-            $shippingAddress = $quote->getShippingAddress();
-            if (!$shippingAddress) {
+            $quoteAddress = $quote->getShippingAddress();
+            $orderAddress = $order->getShippingAddress();
+            if (!$orderAddress || !$this->pickupAddress->isPickupMethod($quoteAddress->getShippingMethod())) {
                 return;
             }
 
-            // Check if this is a Cargus shipping method
-            $shippingMethod = $shippingAddress->getShippingMethod();
-            if (!$this->isCargusShippingMethod($shippingMethod)) {
+            // Only a point chosen in this checkout: other checkouts keep their own handling.
+            $pudoData = $this->sessionCheckout->getData(PickupAddress::SELECTION_SESSION_KEY);
+            if (empty($pudoData['pudo_id'])) {
                 return;
             }
 
-            // Check if PUDO data exists in quote
-            $pudoData = $this->getPudoDataFromQuote($quote);
-            if (!$pudoData) {
+            $quotePudoId = (int)$quoteAddress->getPudoId();
+            if ($quotePudoId && $quotePudoId !== (int)$pudoData['pudo_id']) {
                 return;
             }
 
-            // Update shipping address with PUDO data
-            $this->updateShippingAddressWithPudoData($shippingAddress, $pudoData);
+            $this->updateShippingAddressWithPudoData($orderAddress, $pudoData);
 
         } catch (\Exception $e) {
             $this->logger->error('HyvaCargus Observer: Failed to update shipping address with PUDO data: ' . $e->getMessage(), [
@@ -70,77 +75,9 @@ class SalesModelServiceQuoteSubmitBefore implements ObserverInterface
     }
 
     /**
-     * Check if the shipping method is a Cargus method that requires PUDO selection
+     * Write the pickup point's name, address and id on the order address
      * 
-     * @param string|null $shippingMethod
-     * @return bool
-     */
-    private function isCargusShippingMethod(?string $shippingMethod): bool
-    {
-        if (!$shippingMethod) {
-            return false;
-        }
-
-        // Check for Cargus shipping methods (based on original JavaScript logic)
-        $cargusShippingMethods = [
-            'cargus_shipandgo_cargus_shipandgo',
-            'cargus_shipandgo'
-        ];
-
-        foreach ($cargusShippingMethods as $method) {
-            if (strpos($shippingMethod, $method) !== false) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Get PUDO data from quote
-     * This checks multiple sources: session data, quote custom data, and quote extension attributes
-     * 
-     * @param Quote $quote
-     * @return array|null
-     */
-    private function getPudoDataFromQuote(Quote $quote): ?array
-    {
-        // First, try to get PUDO data from quote custom data (set by HyvaCargus component)
-        $pudoSelectionData = $quote->getData('cargus_selected_pudo_point');
-        if ($pudoSelectionData) {
-            $pudoData = json_decode($pudoSelectionData, true);
-            if (is_array($pudoData) && !empty($pudoData['pudo_id'])) {
-                return $pudoData;
-            }
-        }
-
-        // Fallback: try to get from session data
-        $sessionPudoData = $this->sessionCheckout->getData('cargus_selected_pudo_point');
-        if (is_array($sessionPudoData) && !empty($sessionPudoData['pudo_id'])) {
-            return $sessionPudoData;
-        }
-
-        // Check if shipping address already has PUDO ID set
-        $shippingAddress = $quote->getShippingAddress();
-        if ($shippingAddress && $shippingAddress->getPudoId()) {
-            // If PUDO ID exists but no detailed data, create minimal data structure
-            return [
-                'pudo_id' => $shippingAddress->getPudoId(),
-                'name' => $shippingAddress->getCompany() ?: 'PUDO Point',
-                'address' => implode(', ', $shippingAddress->getStreet() ?: []),
-                'city' => $shippingAddress->getCity(),
-                'postal_code' => $shippingAddress->getPostcode()
-            ];
-        }
-
-        return null;
-    }
-
-    /**
-     * Update shipping address with PUDO data
-     * This ensures the PUDO address is properly set before order conversion
-     * 
-     * @param \Magento\Quote\Api\Data\AddressInterface $shippingAddress
+     * @param \Magento\Sales\Api\Data\OrderAddressInterface $shippingAddress
      * @param array $pudoData
      * @return void
      */
@@ -148,6 +85,8 @@ class SalesModelServiceQuoteSubmitBefore implements ObserverInterface
     {
         // Parse PUDO address if it's a full address string
         $addressParts = $this->parsePudoAddress($pudoData['address'] ?? '');
+        // Fills in what the address string lacks, so no part of the customer's own address stays on the order.
+        $point = $this->pickupAddress->getPoint((int)$pudoData['pudo_id']);
 
         // Update shipping address with PUDO details
         $shippingAddress->setCompany($pudoData['name'] ?? 'PUDO Point');
@@ -157,29 +96,50 @@ class SalesModelServiceQuoteSubmitBefore implements ObserverInterface
             $shippingAddress->setStreet([$addressParts['street']]);
         } elseif (!empty($pudoData['address'])) {
             $shippingAddress->setStreet([$pudoData['address']]);
+        } elseif ($point) {
+            $shippingAddress->setStreet([trim($point->getStreetName() . ' ' . $point->getStreetNo())]);
         }
 
         // Set city
         if (!empty($addressParts['city'])) {
             $shippingAddress->setCity($addressParts['city']);
-        } elseif (!empty($pudoData['city'])) {
-            $shippingAddress->setCity($pudoData['city']);
+        } elseif ($point) {
+            $shippingAddress->setCity($point->getCity());
         }
 
-        // Set postal code
-        if (!empty($addressParts['postal_code'])) {
-            $shippingAddress->setPostcode($addressParts['postal_code']);
-        } elseif (!empty($pudoData['postal_code'])) {
-            $shippingAddress->setPostcode($pudoData['postal_code']);
+        $shippingAddress->setPostcode($addressParts['postal_code'] ?: (string)$point?->getPostalCode());
+
+        if ($point) {
+            $this->setPointCounty($shippingAddress, $point);
         }
 
-        // Set PUDO ID for compatibility with existing plugins
-        if (!empty($pudoData['pudo_id'])) {
-            $shippingAddress->setPudoId($pudoData['pudo_id']);
+        $shippingAddress->setPudoId((int)$pudoData['pudo_id']);
+    }
+
+    /**
+     * The base module books the AWB to the order address's county, so it has to be the point's.
+     *
+     * @param \Magento\Sales\Api\Data\OrderAddressInterface $shippingAddress
+     * @param PudoInterface $point
+     * @return void
+     */
+    private function setPointCounty($shippingAddress, PudoInterface $point): void
+    {
+        if ($shippingAddress->getCountryId() !== 'RO') {
+            return;
         }
 
-        // Preserve original country (don't hardcode 'RO')
-        // The country should already be set correctly by the HyvaCargus component
+        try {
+            $county = $this->countyRepository->getByName($point->getCounty());
+        } catch (NoSuchEntityException $e) {
+            return;
+        }
+
+        // A county with no Magento region is left alone: the base module cannot make an AWB without a region id.
+        if ($county->getRegionId()) {
+            $shippingAddress->setRegionId($county->getRegionId());
+            $shippingAddress->setRegion($county->getName());
+        }
     }
 
     /**

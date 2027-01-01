@@ -10,9 +10,9 @@ namespace Liquidlab\HyvaCargus\Magewire;
 use Hyva\Checkout\Model\Magewire\Component\EvaluationInterface;
 use Hyva\Checkout\Model\Magewire\Component\EvaluationResultFactory;
 use Hyva\Checkout\Model\Magewire\Component\EvaluationResultInterface;
+use Liquidlab\HyvaCargus\Model\PickupAddress;
 use Magento\Checkout\Model\Session as SessionCheckout;
 use Magento\Directory\Model\ResourceModel\Region\CollectionFactory as RegionCollectionFactory;
-use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Quote\Api\CartRepositoryInterface;
 use Magewirephp\Magewire\Component;
@@ -22,7 +22,7 @@ use Urgent\CargusShipGo\Model\CheckoutConfigProvider;
 
 class PudoPoint extends Component implements EvaluationInterface
 {
-    public const CARGUS_PUDO_SESSION_KEY = 'cargus_selected_pudo_point';
+    public const CARGUS_PUDO_SESSION_KEY = PickupAddress::SELECTION_SESSION_KEY;
     
     public string $pudoId = '';
     public string $pudoName = '';
@@ -39,7 +39,8 @@ class PudoPoint extends Component implements EvaluationInterface
         private readonly LoggerInterface $logger,
         private readonly CheckoutConfigProvider $cargusConfigProvider,
         private readonly RegionCollectionFactory $regionCollectionFactory,
-        private readonly PudoRepositoryInterface $pudoRepository
+        private readonly PudoRepositoryInterface $pudoRepository,
+        private readonly PickupAddress $pickupAddress
     ) {
     }
 
@@ -50,7 +51,7 @@ class PudoPoint extends Component implements EvaluationInterface
             $shippingMethod = $quote->getShippingAddress()->getShippingMethod();
             
             // Check if this is a Cargus shipping method that requires pudo selection
-            if (!$this->isCargusShippingMethod($shippingMethod)) {
+            if (!$this->pickupAddress->isPickupMethod($shippingMethod)) {
                 return $resultFactory->createSuccess();
             }
 
@@ -59,8 +60,7 @@ class PudoPoint extends Component implements EvaluationInterface
                     ->withCustomEvent('shipping:method:error');
             }
 
-            // Save pudo point data to quote
-            $this->savePudoPointToQuote();
+            $this->savePudoIdToQuote();
 
             return $resultFactory->createSuccess();
             
@@ -122,8 +122,7 @@ class PudoPoint extends Component implements EvaluationInterface
                 'payment_info' => $this->paymentInfo
             ]);
 
-            // Update shipping address with PUDO point address
-            $this->updateShippingAddressWithPudo($this->pudoId, $this->pudoName, $this->pudoAddress);
+            $this->savePudoIdToQuote();
             
             $this->logger->info('HyvaCargus: Successfully loaded PUDO from database: ' . $this->pudoName . ' (ID: ' . $pudoId . ')');
             
@@ -149,8 +148,7 @@ class PudoPoint extends Component implements EvaluationInterface
 
         $this->sessionCheckout->unsetData(self::CARGUS_PUDO_SESSION_KEY);
         
-        // Restore original customer shipping address
-        $this->restoreOriginalShippingAddress();
+        $this->removePudoFromQuote();
     }
 
 
@@ -410,16 +408,6 @@ class PudoPoint extends Component implements EvaluationInterface
         return $coordinates !== null;
     }
 
-    private function isCargusShippingMethod(?string $shippingMethod): bool
-    {
-        if (empty($shippingMethod)) {
-            return false;
-        }
-
-        // Check if this is a Cargus shipping method that requires pudo selection
-        return strpos($shippingMethod, 'cargus_shipandgo') !== false;
-    }
-
     /**
      * Filter PUDO points by distance from customer location to improve performance
      * Only returns points within the specified radius
@@ -489,203 +477,39 @@ class PudoPoint extends Component implements EvaluationInterface
         return $earthRadius * $c;
     }
 
-    private function savePudoPointToQuote(): void
+    /**
+     * Only the point's id goes on the cart address, which keeps the customer's own address.
+     */
+    private function savePudoIdToQuote(): void
     {
-        try {
-            $quote = $this->sessionCheckout->getQuote();
-            
-            // Save pudo point data to quote using extension attributes or custom field
-            // This follows the same pattern as the original CargusShipGo module
-            $pudoData = [
-                'pudo_id' => $this->pudoId,
-                'name' => $this->pudoName,
-                'address' => $this->pudoAddress,
-                'latitude' => $this->pudoLatitude,
-                'longitude' => $this->pudoLongitude,
-                'type' => $this->pudoType,
-                'payment_info' => $this->paymentInfo
-            ];
+        $quote = $this->sessionCheckout->getQuote();
+        $shippingAddress = $quote->getShippingAddress();
 
-            // Save to quote - this will be handled by the original module's mechanisms
-            $quote->setData('cargus_selected_pudo_point', json_encode($pudoData));
-            $this->quoteRepository->save($quote);
-            
-        } catch (LocalizedException $e) {
-            $this->logger->error('HyvaCargus: Failed to save pudo point to quote: ' . $e->getMessage());
-            throw $e;
+        if ((int)$shippingAddress->getPudoId() === (int)$this->pudoId) {
+            return;
         }
+
+        $this->pickupAddress->releaseFromQuote($shippingAddress);
+        $shippingAddress->setPudoId((int)$this->pudoId);
+        $this->quoteRepository->save($quote);
     }
 
-    /**
-     * Update shipping address with PUDO point address
-     * This replaces the customer's shipping address with the PUDO point address
-     * 
-     * @param string $pudoId
-     * @param string $name
-     * @param string $address
-     * @return void
-     */
-    private function updateShippingAddressWithPudo(string $pudoId, string $name, string $address): void
+    private function removePudoFromQuote(): void
     {
         try {
             $quote = $this->sessionCheckout->getQuote();
             $shippingAddress = $quote->getShippingAddress();
-            
-            if (!$shippingAddress) {
-                $this->logger->warning('HyvaCargus: No shipping address found to update with PUDO');
+
+            if (!$shippingAddress->getPudoId()) {
                 return;
             }
 
-            // Get the original country before saving original address data
-            $originalCountryId = $shippingAddress->getCountryId();
-
-            // Save original address data before replacing it
-            $this->saveOriginalShippingAddress($shippingAddress);
-
-            // Parse PUDO address - format is typically: "CITY, Street Name, Nr. X, Postal Code"
-            $addressParts = $this->parsePudoAddress($address);
-            
-            // Update shipping address with PUDO details
-            $shippingAddress->setCompany($name); // Store PUDO name in company field
-            $shippingAddress->setStreet([$addressParts['street'] ?? $address]); // Use parsed street or full address
-            $shippingAddress->setCity($addressParts['city'] ?? 'Unknown');
-            $shippingAddress->setPostcode($addressParts['postal_code'] ?? '');
-            
-            // Preserve the original customer's country instead of hardcoding 'RO'
-            // This follows Hyva checkout best practices for country handling
-            $countryToUse = $originalCountryId ?: 'RO'; // Fallback to 'RO' only if no original country
-            $shippingAddress->setCountryId($countryToUse);
-            
-            // Set PUDO ID for the existing plugins to work
-            $shippingAddress->setPudoId($pudoId);
-            
-            // Save the updated quote
-            $this->quoteRepository->save($quote);
-            
-            $this->logger->info('HyvaCargus: Updated shipping address with PUDO point: ' . $name . ' (City: ' . ($addressParts['city'] ?? 'Unknown') . ', Country: ' . $countryToUse . ')');
-            
-        } catch (\Exception $e) {
-            $this->logger->error('HyvaCargus: Failed to update shipping address with PUDO: ' . $e->getMessage());
-        }
-    }
-
-    /**
-     * Restore original customer shipping address
-     * This restores the customer's original address when PUDO is cleared
-     * 
-     * @return void
-     */
-    private function restoreOriginalShippingAddress(): void
-    {
-        try {
-            $originalAddressData = $this->sessionCheckout->getData('original_shipping_address');
-            
-            if (!$originalAddressData) {
-                $this->logger->info('HyvaCargus: No original address to restore');
-                return;
-            }
-
-            $quote = $this->sessionCheckout->getQuote();
-            $shippingAddress = $quote->getShippingAddress();
-            
-            if (!$shippingAddress) {
-                $this->logger->warning('HyvaCargus: No shipping address found to restore');
-                return;
-            }
-
-            // Restore original address data
-            $shippingAddress->setCompany($originalAddressData['company'] ?? '');
-            $shippingAddress->setStreet($originalAddressData['street'] ?? []);
-            $shippingAddress->setCity($originalAddressData['city'] ?? '');
-            $shippingAddress->setPostcode($originalAddressData['postcode'] ?? '');
-            $shippingAddress->setCountryId($originalAddressData['country_id'] ?? '');
-            $shippingAddress->setRegionId($originalAddressData['region_id'] ?? null);
-            $shippingAddress->setRegion($originalAddressData['region'] ?? '');
-            
-            // Clear PUDO ID
+            $this->pickupAddress->releaseFromQuote($shippingAddress);
             $shippingAddress->setPudoId(null);
-            
-            // Save the updated quote
             $this->quoteRepository->save($quote);
-            
-            // Clear the saved original address
-            $this->sessionCheckout->unsetData('original_shipping_address');
-            
-            $this->logger->info('HyvaCargus: Restored original shipping address');
-            
         } catch (\Exception $e) {
-            $this->logger->error('HyvaCargus: Failed to restore original shipping address: ' . $e->getMessage());
+            $this->logger->error('HyvaCargus: Failed to remove the pickup point from the quote: ' . $e->getMessage());
         }
-    }
-
-    /**
-     * Save original shipping address data before replacing with PUDO
-     * 
-     * @param \Magento\Quote\Api\Data\AddressInterface $shippingAddress
-     * @return void
-     */
-    private function saveOriginalShippingAddress($shippingAddress): void
-    {
-        // Only save if we haven't already saved the original address
-        if (!$this->sessionCheckout->getData('original_shipping_address')) {
-            $originalAddressData = [
-                'company' => $shippingAddress->getCompany(),
-                'street' => $shippingAddress->getStreet(),
-                'city' => $shippingAddress->getCity(),
-                'postcode' => $shippingAddress->getPostcode(),
-                'country_id' => $shippingAddress->getCountryId(),
-                'region_id' => $shippingAddress->getRegionId(),
-                'region' => $shippingAddress->getRegion(),
-            ];
-            
-            $this->sessionCheckout->setData('original_shipping_address', $originalAddressData);
-            $this->logger->info('HyvaCargus: Saved original shipping address for restoration');
-        }
-    }
-
-    /**
-     * Parse PUDO address string into components
-     * Expected format: "CITY, Street Name, Nr. X, Postal Code"
-     * 
-     * @param string $address
-     * @return array
-     */
-    private function parsePudoAddress(string $address): array
-    {
-        $result = [
-            'city' => '',
-            'street' => '',
-            'postal_code' => ''
-        ];
-
-        try {
-            // Split by comma and clean up parts
-            $parts = array_map('trim', explode(',', $address));
-            
-            if (count($parts) >= 1) {
-                $result['city'] = $parts[0];
-            }
-            
-            if (count($parts) >= 2) {
-                // Combine street parts (everything except first and last if postal code is present)
-                $streetParts = array_slice($parts, 1);
-                
-                // Check if last part looks like a postal code (digits)
-                $lastPart = end($streetParts);
-                if (preg_match('/\b\d{6}\b/', $lastPart)) {
-                    $result['postal_code'] = trim(preg_replace('/.*?(\d{6}).*/', '$1', $lastPart));
-                    array_pop($streetParts); // Remove postal code from street parts
-                }
-                
-                $result['street'] = implode(', ', $streetParts);
-            }
-            
-        } catch (\Exception $e) {
-            $this->logger->warning('HyvaCargus: Failed to parse PUDO address: ' . $e->getMessage());
-            $result['street'] = $address; // Fallback to full address
-        }
-
-        return $result;
     }
 
     /**

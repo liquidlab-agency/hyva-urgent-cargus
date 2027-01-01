@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Module-local PHPUnit config for the Liquidlab_HyvaCargus unit tests.
+
+  From the Magento root:
+    vendor/bin/phpunit -c vendor/liquidlab-agency/hyva-urgent-cargus/phpunit.xml.dist
+
+  Outside a Magento project, point MAGENTO_AUTOLOAD at a Magento vendor/autoload.php.
+  The tests need composer's autoloader only, no Magento bootstrap.
+-->
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="https://schema.phpunit.de/10.5/phpunit.xsd"
+         bootstrap="Test/bootstrap.php"
+         colors="true"
+         beStrictAboutOutputDuringTests="true"
+         beStrictAboutTestsThatDoNotTestAnything="true"
+         failOnRisky="true"
+         failOnWarning="true"
+         cacheDirectory=".phpunit.cache">
+    <testsuites>
+        <testsuite name="Liquidlab_HyvaCargus Unit Tests">
+            <directory>Test/Unit</directory>
+        </testsuite>
+    </testsuites>
+</phpunit>
